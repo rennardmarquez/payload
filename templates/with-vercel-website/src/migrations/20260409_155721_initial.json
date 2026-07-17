@@ -7315,12 +7315,11 @@
           "primaryKey": false,
           "notNull": false
         },
-        "processing": {
-          "name": "processing",
-          "type": "boolean",
+        "processing_until": {
+          "name": "processing_until",
+          "type": "timestamp(3) with time zone",
           "primaryKey": false,
-          "notNull": false,
-          "default": false
+          "notNull": false
         },
         "updated_at": {
           "name": "updated_at",
@@ -7428,11 +7427,11 @@
           "method": "btree",
           "with": {}
         },
-        "payload_jobs_processing_idx": {
-          "name": "payload_jobs_processing_idx",
+        "payload_jobs_processing_until_idx": {
+          "name": "payload_jobs_processing_until_idx",
           "columns": [
             {
-              "expression": "processing",
+              "expression": "processing_until",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

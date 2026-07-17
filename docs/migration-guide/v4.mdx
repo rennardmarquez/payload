@@ -820,9 +820,30 @@ The `jobsCollectionOverrides` warning that detected extra hooks and prompted use
 
 The permanent `processing` checkbox has been replaced by an indexed `processingUntil` date. Payload renews this lease while a worker is alive and recovers it through the normal jobs runner after it expires.
 
-Before migrating the database, stop all v3 job runners. Pending jobs should have an empty `processingUntil`. Migrate unfinished v3 rows with `processing: true` to an already-expired `processingUntil`; the v4 runner will count that abandoned attempt and apply its retry rules. Do not run v3 and v4 job workers at the same time.
+Before migrating, stop all v3 job runners. Do not run v3 and v4 job workers at the same time.
 
-Update any custom `jobsCollectionOverrides` or direct queries that reference `processing`. A future `processingUntil` means running; an empty value means pending.
+Create the predefined migration for your database adapter:
+
+```sh
+# MongoDB
+pnpm payload migrate:create --file @payloadcms/db-mongodb/jobs-processing-lease-v4
+
+# PostgreSQL
+pnpm payload migrate:create --file @payloadcms/db-postgres/jobs-processing-lease-v4
+
+# Vercel Postgres
+pnpm payload migrate:create --file @payloadcms/db-vercel-postgres/jobs-processing-lease-v4
+
+# SQLite
+pnpm payload migrate:create --file @payloadcms/db-sqlite/jobs-processing-lease-v4
+
+# Cloudflare D1
+pnpm payload migrate:create --file @payloadcms/db-d1-sqlite/jobs-processing-lease-v4
+```
+
+Then run it normally with `pnpm payload migrate`. The migration replaces the field and its index. Existing `processing: true` jobs become expired leases, so the v4 runner counts the abandoned attempt and applies its normal retry rules. Pending jobs receive no lease. `totalTried` is not changed by the migration.
+
+Update any custom `jobsCollectionOverrides` or direct queries that reference `processing`. A future `processingUntil` means running; an empty value means pending. The predefined SQL migrations follow a custom jobs table name, but if your override changed either field's database name, edit the generated migration before running it.
 
 The lease duration defaults to two minutes and can be changed with `jobs.processingLeaseDuration`.
 
