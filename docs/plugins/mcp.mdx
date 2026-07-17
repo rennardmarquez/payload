@@ -25,7 +25,7 @@ This plugin adds [Model Context Protocol](https://modelcontextprotocol.io/docs/g
 - Two transports out of the box:
   - **HTTP** at `/api/mcp` - for remote clients, using Payload auth when provided
   - **stdio** via the `payload-mcp` bin - for local AI clients spawning a child process
-- Stable discovery and CRUD tools for configured collections and globals (`getConfigInfo`, `getCollectionSchema`, `findDocuments`, `createDocument`, `updateDocument`, `deleteDocuments`, `getGlobalSchema`, `findGlobal`, `updateGlobal`) - filtered by Payload access and configurable with simple keys like `tools: { delete: false }`
+- Stable discovery and CRUD tools for configured collections and globals (`getConfigInfo`, `getCollectionSchema`, `findDocuments`, `createDocument`, `updateDocument`, `deleteDocuments`, `getUploadInstructions`, `getGlobalSchema`, `findGlobal`, `updateGlobal`) - filtered by Payload access and configurable with simple keys like `tools: { delete: false }`
 - Auth-enabled collections expose opt-in `login`, `auth`, `forgotPassword`, `resetPassword`, `unlock`, `verify` tools
 - Define your own `tools`, `prompts`, and `resources` with full TypeScript inference via `defineTool` / `defineCollectionTool` / `defineGlobalTool` / `definePrompt`
 - Gate tools, prompts, and resources with code-level `access` callbacks while Payload access control still protects the underlying documents
@@ -80,6 +80,30 @@ The stdio server above is for local development, and works even when the dev ser
 
 For deployed apps and remote clients, use the HTTP transport - `mcpPlugin` exposes `POST /api/mcp`.
 Most setups should [create a user API key](#creating-an-api-key), then point your client at the endpoint - see [Connecting MCP clients](#http).
+
+### Uploading files
+
+Upload collections include a `getUploadInstructions` tool. It keeps the file itself out of MCP tool arguments:
+
+```text
+MCP client
+  -> calls getUploadInstructions with the collection and file metadata
+
+Payload
+  -> returns an HTTP request or named provider instruction, plus a file value
+
+MCP client
+  -> sends the original file using the HTTP request
+     or calls the MCP tool named by the provider instruction
+  -> calls createDocument or updateDocument with { source: "uploadReference", file: <returned file> }
+
+Payload
+  -> runs normal file validation, image processing, hooks, and document creation
+```
+
+When supported by the storage adapter, the HTTP request uploads directly to the storage provider and bypasses Payload. Otherwise, it uploads to temporary storage through Payload. Named provider instructions tell the client to call an MCP tool with the returned name; if that tool is not installed, the upload is unsupported.
+
+The program running the MCP client must be able to read the local file and send its bytes. A remote Payload server cannot read a path on the caller's computer, and the file should not be converted to base64 for `createDocument` or `updateDocument`.
 
 ### Configuring per-collection tools
 
@@ -168,7 +192,7 @@ authenticated user, provide an override object with `access: () => true`.
 
 The `tools` map keys can be:
 
-- A built-in key (`getCollectionSchema`, `find`, `create`, `update`, `delete`, plus auth tool names on auth collections): set to `false` to disable, or to an override object `{ access?, description?, overrideResponse? }`. Auth tools also accept `true` to enable with no overrides.
+- A built-in key (`getCollectionSchema`, `getUploadInstructions` on upload collections, `find`, `create`, `update`, `delete`, plus auth tool names on auth collections): set to `false` to disable, or to an override object `{ access?, description?, overrideResponse? }`. Auth tools also accept `true` to enable with no overrides.
 - A custom name: a value produced by `defineCollectionTool(...)`.
 
 `getConfigInfo` is always registered as a top-level tool. It returns the collection and global slugs visible to the current MCP client.
@@ -176,6 +200,15 @@ The `tools` map keys can be:
 ### Per-global options
 
 `globals[slug]` accepts the same shape, but the built-in keys are limited to `getGlobalSchema`, `find`, and `update` (globals are singletons; create / delete don't apply).
+
+## Uploading files
+
+MCP can add or replace files in upload-enabled collections.
+
+- For a file that is already online, include its URL in your prompt: `Add https://example.com/logo.png to the media library with the alt text "Company logo".`
+- If your MCP client supports attachments, attach a small local file and ask the agent to upload it.
+
+The agent reads the collection's upload settings before acting. MIME type and file-size restrictions still apply, URL uploads respect `pasteURL` and its allow list, and local files are transferred as base64.
 
 ## Transports
 
@@ -264,43 +297,46 @@ development.
 
 ### Custom auth
 
-For custom auth, provide an `AuthorizedMCP` from `overrideGetAuthorizedMCP`.
-Return the authenticated user, whether MCP handlers should call Payload local
-APIs with `overrideAccess`, and the MCP items available to the caller.
-`overrideAccess` follows Payload core semantics: when true, MCP skips item access
-callbacks and built-in permission checks.
+Use `overrideGetAuthorizedMCP` to replace the default Payload authentication and
+MCP authorization flow. The custom resolver must:
 
-This hook replaces the default resolver, so it is responsible for returning only
-the `items` that caller should see.
+1. Authenticate the caller and assign the matching Payload user to `req.user`.
+   Assign `null` when the caller is anonymous.
+2. Return only the MCP `items` that caller may use.
+3. Return the `overrideAccess` value that handlers should pass to Payload's local
+   API.
+
+`req.user` is the single source of truth for the caller's identity. Payload
+access control, MCP access callbacks, and local API calls that receive `req` all
+use it.
+
+<Banner type="warning">
+  Always assign `req.user`, including `req.user = null` for an anonymous caller.
+  The hook replaces the default resolver, so the plugin does not authenticate or
+  clear the request user for you.
+</Banner>
 
 ```ts
-import { type AuthorizedMCP, mcpPlugin } from '@payloadcms/plugin-mcp'
+import { mcpPlugin } from '@payloadcms/plugin-mcp'
 
 mcpPlugin({
-  overrideGetAuthorizedMCP: async ({ pluginConfig, req }) => {
-    const userId = req.headers.get('X-User-Id')
-    if (userId) {
-      const user = await req.payload.findByID({
-        id: userId,
-        collection: 'users',
-        disableErrors: true,
-      })
-
-      return {
-        items: pluginConfig.items,
-        overrideAccess: false,
-        user,
-      }
-    }
+  overrideGetAuthorizedMCP: async ({ overrideAccess, pluginConfig, req }) => {
+    // Your application verifies the external credentials and returns the
+    // matching Payload user, or null when the caller is anonymous.
+    const user = await authenticateAndResolvePayloadUser(req)
+    req.user = user ?? null
 
     return {
-      items: [],
-      overrideAccess: false,
-      user: null,
+      items: req.user ? pluginConfig.items : [],
+      overrideAccess,
     }
   },
 })
 ```
+
+This example allows every configured MCP item for any resolved user. Filter
+`pluginConfig.items` before returning when different users should see different
+items.
 
 The handler receives:
 
@@ -456,7 +492,6 @@ A "top-level" tool isn't scoped to a collection or global. Its wire name is exac
 
 ```ts
 import { defineTool, mcpPlugin } from '@payloadcms/plugin-mcp'
-import { localAPIDefaults } from '@payloadcms/plugin-mcp'
 import * as z from 'zod'
 
 mcpPlugin({
@@ -466,14 +501,14 @@ mcpPlugin({
       input: z.object({
         sides: z.number().int().min(2).max(1000).default(6),
       }),
-    }).handler(async ({ input, authorizedMCP, req }) => {
+    }).handler(async ({ authorizedMCP, input, req }) => {
       const result = Math.floor(Math.random() * input.sides) + 1
 
       await req.payload.create({
         collection: 'rolls',
         data: { sides: input.sides, result, user: req.user?.id },
+        overrideAccess: authorizedMCP.overrideAccess,
         req,
-        ...localAPIDefaults(authorizedMCP),
       })
 
       return {
@@ -490,7 +525,6 @@ A collection tool's wire name is exactly its key. Payload adds a `collectionSlug
 
 ```ts
 import { defineCollectionTool, mcpPlugin } from '@payloadcms/plugin-mcp'
-import { localAPIDefaults } from '@payloadcms/plugin-mcp'
 import * as z from 'zod'
 
 mcpPlugin({
@@ -507,8 +541,8 @@ mcpPlugin({
             id: input.id,
             collection: collectionSlug,
             data: { _status: 'published' },
+            overrideAccess: authorizedMCP.overrideAccess,
             req,
-            ...localAPIDefaults(authorizedMCP),
           })
           return {
             content: [
@@ -531,7 +565,6 @@ mcpPlugin({
 
 ```ts
 import { defineGlobalTool, mcpPlugin } from '@payloadcms/plugin-mcp'
-import { localAPIDefaults } from '@payloadcms/plugin-mcp'
 import * as z from 'zod'
 
 mcpPlugin({
@@ -547,8 +580,8 @@ mcpPlugin({
           const result = await req.payload.updateGlobal({
             slug: globalSlug,
             data: { maintenanceMode: input.enabled },
+            overrideAccess: authorizedMCP.overrideAccess,
             req,
-            ...localAPIDefaults(authorizedMCP),
           })
 
           return {
@@ -671,32 +704,32 @@ mcpPlugin({
 })
 ```
 
-## `AuthorizedMCP` and `localAPIDefaults`
+## Request identity and `AuthorizedMCP`
 
-Tool handlers receive an `authorizedMCP` object describing the caller:
+The authenticated user is available as `req.user`. Tool handlers also receive
+an `authorizedMCP` object describing the MCP authorization result:
 
 ```ts
 type AuthorizedMCP = {
   items: MCPItem[] // the items this caller may use
   overrideAccess: boolean // whether handlers should bypass Payload access control
-  user: User | null // the resolved user
 }
 ```
 
-When calling Payload's local API from a handler, spread `localAPIDefaults(authorizedMCP)` to forward `user` and `overrideAccess` together - this keeps the two pieces of caller state from drifting apart:
+When calling Payload's local API from a tool handler, pass `req` and
+`authorizedMCP.overrideAccess`. The local API reads the user from `req.user`:
 
 ```ts
-import { localAPIDefaults } from '@payloadcms/plugin-mcp'
-
 await req.payload.create({
   collection: 'posts',
   data,
+  overrideAccess: authorizedMCP.overrideAccess,
   req,
-  ...localAPIDefaults(authorizedMCP),
 })
 ```
 
-Built-in CRUD tools already use this pattern, so they automatically run under the resolved user unless `overrideAccess` is true.
+Built-in CRUD tools already use this pattern. They run as `req.user` unless
+`overrideAccess` is true.
 
 Prompt and resource handlers receive `req`, but not `authorizedMCP`.
 
